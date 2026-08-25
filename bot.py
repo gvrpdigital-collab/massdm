@@ -126,18 +126,20 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
         )
         return
 
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
     try:
         members = [member async for member in interaction.guild.fetch_members(limit=None)]
         user_ids = [member.id for member in members if role in member.roles and not member.bot]
     except discord.HTTPException:
-        await interaction.response.send_message("Failed to fetch members.", ephemeral=True)
+        await interaction.followup.send("Failed to fetch members.", ephemeral=True)
         return
 
     total = len(user_ids)
     num_bots = len(ALL_BOTS)
     estimated_minutes = round((total * (DM_DELAY_SECONDS + JITTER_SECONDS)) / 60) if total else 0
     
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"Starting multi-bot safe-mode DM send for {role.name} to {total} members.\n"
         f"Splitting the load across {num_bots} bot(s).\n"
         f"Estimated completion time: {estimated_minutes} minute(s).",
