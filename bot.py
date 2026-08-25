@@ -175,13 +175,21 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
 
 async def main():
     global ALL_BOTS
-    
+
     for i, token in enumerate(TOKENS):
         bot = AppealBot(token_index=i)
         ALL_BOTS.append(bot)
 
-    # Start all bots concurrently
-    await asyncio.gather(*[bot.start(token) for bot, token in zip(ALL_BOTS, TOKENS)])
+    tasks = []
+
+    # Stagger logins so the bots do not connect simultaneously.
+    for bot, token in zip(ALL_BOTS, TOKENS):
+        print(f"Logging in Bot {bot.token_index + 1}...")
+        tasks.append(asyncio.create_task(bot.start(token)))
+        await asyncio.sleep(5.0)
+
+    # Keep the process running while all bots remain online.
+    await asyncio.gather(*tasks)
 
 
 asyncio.run(main())
