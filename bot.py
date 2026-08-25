@@ -7,10 +7,12 @@ import discord
 from discord import app_commands
 
 
-DM_DELAY_SECONDS = 3.5
+DM_DELAY_SECONDS = 5.0
+JITTER_SECONDS = 1.0
 LONG_BREAK_SECONDS = 60
-BREAK_INTERVAL = 40
+BREAK_INTERVAL = 25
 PROGRESS_INTERVAL = 50
+MAX_RATE_LIMIT_RETRIES = 3
 
 
 def load_env_file(path=".env"):
@@ -29,45 +31,94 @@ def load_env_file(path=".env"):
 
 load_env_file()
 
-TOKEN = os.getenv("DISCORD_TOKEN")
+# Expected format of DISCORD_TOKEN: "token1,token2,token3"
+RAW_TOKENS = os.getenv("DISCORD_TOKEN", "")
+TOKENS = [t.strip() for t in RAW_TOKENS.split(",") if t.strip()]
+
 GUILD_ID = os.getenv("DISCORD_GUILD_ID")
 
-if not TOKEN:
-    raise RuntimeError("DISCORD_TOKEN is missing from .env or the environment")
+if len(TOKENS) < 1:
+    raise RuntimeError("DISCORD_TOKEN is required and should contain comma-separated tokens.")
 
 intents = discord.Intents.default()
 intents.members = True
-intents.dm_messages = True
+
+# Global list to track all bot instances
+ALL_BOTS = []
 
 
 class AppealBot(discord.Client):
-    def __init__(self):
+    def __init__(self, token_index):
         super().__init__(intents=intents)
+        self.token_index = token_index
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
+        # Only register the /sendappeal command
+        command = app_commands.Command(
+            name="sendappeal",
+            description="Sends a safe, delayed DM to all members with a specific role",
+            callback=send_appeal,
+        )
+        command.default_permissions = discord.Permissions(administrator=True)
+        self.tree.add_command(command)
+
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
-            print("Slash commands registered for the configured guild.")
+            print(f"Bot {self.token_index + 1}: Slash commands registered for the configured guild.")
         else:
             await self.tree.sync()
-            print("Global slash commands registered.")
+            print(f"Bot {self.token_index + 1}: Global slash commands registered.")
 
     async def on_ready(self):
-        print(f"Bot is online as {self.user}")
+        print(f"Bot {self.token_index + 1} is online as {self.user}")
 
 
-bot = AppealBot()
+async def dm_worker(bot: discord.Client, user_ids: list[int], message: str) -> tuple[int, int]:
+    sent = 0
+    failed = 0
+    start_time = time.monotonic()
+    total = len(user_ids)
+    
+    if total == 0:
+        return sent, failed
+
+    print(f"[Bot {bot.user.name}] Started sending to {total} members.")
+
+    for index, uid in enumerate(user_ids):
+        if index > 0 and index % BREAK_INTERVAL == 0:
+            print(f"[Bot {bot.user.name}] Interval reached. Taking a 1-minute break...")
+            await asyncio.sleep(LONG_BREAK_SECONDS)
+
+        await asyncio.sleep(DM_DELAY_SECONDS + random.uniform(0, JITTER_SECONDS))
+
+        for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+            try:
+                user = await bot.fetch_user(uid)
+                await user.send(message)
+                sent += 1
+                break
+            except discord.RateLimited as error:
+                if attempt == MAX_RATE_LIMIT_RETRIES:
+                    failed += 1
+                    print(f"[Bot {bot.user.name}] Rate limit persisted for {uid}; giving up after retries.")
+                    break
+                print(f"[Bot {bot.user.name}] Rate limited. Waiting {error.retry_after:.1f}s before retrying...")
+                await asyncio.sleep(error.retry_after)
+            except discord.HTTPException as error:
+                failed += 1
+                print(f"[Bot {bot.user.name}] Failed to DM {uid}: {error}")
+                break
+
+        if (index + 1) % PROGRESS_INTERVAL == 0 or index + 1 == total:
+            elapsed = round(time.monotonic() - start_time)
+            print(f"[Bot {bot.user.name}] [Progress] {index + 1}/{total} | Sent: {sent} | Failed: {failed} | {elapsed}s elapsed")
+
+    return sent, failed
 
 
-@bot.tree.command(
-    name="sendappeal",
-    description="Sends a safe, delayed DM to all members with a specific role",
-)
-@app_commands.describe(role="The role to DM", message="The message to send")
-@app_commands.default_permissions(administrator=True)
 async def send_appeal(interaction: discord.Interaction, role: discord.Role, message: str):
     if not interaction.user.guild_permissions.administrator:
         await interaction.response.send_message(
@@ -75,57 +126,60 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
         )
         return
 
-    estimated_minutes = round((len(role.members) * 5) / 60)
-    await interaction.response.send_message(
-        f"Starting safe-mode DM send for {role.name}.\n"
-        f"This will take approximately {estimated_minutes} minutes.",
-        ephemeral=True,
-    )
-
     try:
         members = [member async for member in interaction.guild.fetch_members(limit=None)]
-        members = [member for member in members if role in member.roles]
+        user_ids = [member.id for member in members if role in member.roles and not member.bot]
     except discord.HTTPException:
-        await interaction.followup.send("Failed to fetch members.", ephemeral=True)
+        await interaction.response.send_message("Failed to fetch members.", ephemeral=True)
         return
 
-    total = len(members)
-    sent = 0
-    failed = 0
+    total = len(user_ids)
+    num_bots = len(ALL_BOTS)
+    estimated_minutes = round((total * (DM_DELAY_SECONDS + JITTER_SECONDS)) / 60) if total else 0
+    
+    await interaction.response.send_message(
+        f"Starting multi-bot safe-mode DM send for {role.name} to {total} members.\n"
+        f"Splitting the load across {num_bots} bot(s).\n"
+        f"Estimated completion time: {estimated_minutes} minute(s).",
+        ephemeral=True,
+    )
+
+    if total == 0:
+        await interaction.followup.send("No members with that role were found to DM.", ephemeral=True)
+        return
+
+    # Split members evenly among available bots
+    chunk_size = (total + num_bots - 1) // num_bots
+    chunks = [user_ids[i * chunk_size : (i + 1) * chunk_size] for i in range(num_bots)]
+
+    tasks = []
     start_time = time.monotonic()
+    
+    for i, bot in enumerate(ALL_BOTS):
+        if chunks[i]:
+            tasks.append(dm_worker(bot, chunks[i], message))
 
-    print(f"Sending DMs to {total} members. Safe-mode active...")
+    results = await asyncio.gather(*tasks)
 
-    for index, member in enumerate(members):
-        if member.bot:
-            continue
-
-        if index > 0 and index % BREAK_INTERVAL == 0:
-            print("Interval reached. Taking a 1-minute break...")
-            await asyncio.sleep(LONG_BREAK_SECONDS)
-
-        await asyncio.sleep(DM_DELAY_SECONDS + random.uniform(0, 2))
-
-        try:
-            await member.send(message)
-            sent += 1
-        except discord.HTTPException as error:
-            failed += 1
-            if error.status == 429 or error.code == 50035:
-                print("Rate limit detected. Pausing for 5 minutes...")
-                await asyncio.sleep(300)
-            else:
-                print(f"Failed to DM {member}: {error}")
-
-        if (index + 1) % PROGRESS_INTERVAL == 0 or index + 1 == total:
-            elapsed = round(time.monotonic() - start_time)
-            print(f"[Progress] {index + 1}/{total} | Sent: {sent} | Failed: {failed} | {elapsed}s elapsed")
-
+    sent = sum(r[0] for r in results)
+    failed = sum(r[1] for r in results)
     duration = round(time.monotonic() - start_time)
+    
     await interaction.followup.send(
-        f"Finished!\nSent: {sent}\nFailed: {failed}\nTime: {round(duration / 60)} mins",
+        f"DM sending complete!\nSent: {sent}\nFailed: {failed}\nTime: {round(duration / 60)} mins",
         ephemeral=True,
     )
 
 
-bot.run(TOKEN)
+async def main():
+    global ALL_BOTS
+    
+    for i, token in enumerate(TOKENS):
+        bot = AppealBot(token_index=i)
+        ALL_BOTS.append(bot)
+
+    # Start all bots concurrently
+    await asyncio.gather(*[bot.start(token) for bot, token in zip(ALL_BOTS, TOKENS)])
+
+
+asyncio.run(main())
