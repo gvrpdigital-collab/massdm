@@ -66,7 +66,14 @@ class AppealBot(discord.Client):
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
+            try:
+                await self.tree.sync(guild=guild)
+            except discord.Forbidden as error:
+                raise RuntimeError(
+                    f"Bot {self.token_index + 1} cannot access guild {GUILD_ID}. "
+                    "Invite this bot to the server with applications.commands, "
+                    "or check DISCORD_GUILD_ID."
+                ) from error
             print(f"Bot {self.token_index + 1}: Slash commands registered for the configured guild.")
         else:
             await self.tree.sync()
