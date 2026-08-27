@@ -12,6 +12,7 @@ JITTER_SECONDS = 2.0
 LONG_BREAK_SECONDS = 120
 BREAK_INTERVAL = 20
 MAX_RATE_LIMIT_RETRIES = 3
+PROGRESS_INTERVAL = 100  # Added: Log progress to console every 100 DMs
 
 
 def load_env_file(path=".env"):
@@ -94,8 +95,9 @@ async def dm_worker(bot: discord.Client, user_ids: list[int], message: str) -> t
     print(f"[Bot {bot.user.name}] Started sending to {total} members.")
 
     for index, uid in enumerate(user_ids):
+        # Interval check for break
         if index > 0 and index % BREAK_INTERVAL == 0:
-            print(f"[Bot {bot.user.name}] Interval reached. Taking a 1-minute break...")
+            print(f"[Bot {bot.user.name}] Interval reached ({index} DMs processed). Taking a 2-minute break...")
             await asyncio.sleep(LONG_BREAK_SECONDS)
 
         await asyncio.sleep(DM_DELAY_SECONDS + random.uniform(0, JITTER_SECONDS))
@@ -118,9 +120,24 @@ async def dm_worker(bot: discord.Client, user_ids: list[int], message: str) -> t
                 print(f"[Bot {bot.user.name}] Failed to DM {uid}: {error}")
                 break
 
-        if (index + 1) % PROGRESS_INTERVAL == 0 or index + 1 == total:
+        processed = index + 1
+        # Log progress every 100 DMs (or at the very last DM)
+        if processed % PROGRESS_INTERVAL == 0 or processed == total:
             elapsed = round(time.monotonic() - start_time)
-            print(f"[Bot {bot.user.name}] [Progress] {index + 1}/{total} | Sent: {sent} | Failed: {failed} | {elapsed}s elapsed")
+            avg_sec_per_dm = elapsed / processed
+            remaining_dms = total - processed
+            eta_seconds = round(remaining_dms * avg_sec_per_dm)
+            
+            eta_hours, remainder = divmod(eta_seconds, 3600)
+            eta_minutes, _ = divmod(remainder, 60)
+            
+            eta_str = f"{eta_hours}h {eta_minutes}m" if eta_hours > 0 else f"{eta_minutes}m"
+            
+            print(
+                f"[Bot {bot.user.name}] [Progress] {processed}/{total} processed | "
+                f"Sent: {sent} | Failed: {failed} | "
+                f"Elapsed: {round(elapsed / 60)}m | ETA: ~{eta_str}"
+            )
 
     return sent, failed
 
@@ -143,12 +160,21 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
 
     total = len(user_ids)
     num_bots = len(ALL_BOTS)
-    estimated_minutes = round((total * (DM_DELAY_SECONDS + JITTER_SECONDS)) / 60) if total else 0
+    
+    # Calculate realistic estimated time including LONG_BREAK_SECONDS
+    if total:
+        dms_per_bot = total / num_bots
+        avg_delay_per_dm = DM_DELAY_SECONDS + (JITTER_SECONDS / 2)
+        base_dm_time = dms_per_bot * avg_delay_per_dm
+        break_time = (dms_per_bot // BREAK_INTERVAL) * LONG_BREAK_SECONDS
+        estimated_minutes = round((base_dm_time + break_time) / 60)
+    else:
+        estimated_minutes = 0
     
     await interaction.followup.send(
         f"Starting multi-bot safe-mode DM send for {role.name} to {total} members.\n"
         f"Splitting the load across {num_bots} bot(s).\n"
-        f"Estimated completion time: {estimated_minutes} minute(s).",
+        f"Estimated completion time: ~{round(estimated_minutes / 60, 1)} hour(s) ({estimated_minutes} mins).",
         ephemeral=True,
     )
 
@@ -164,7 +190,7 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
     start_time = time.monotonic()
     
     for i, bot in enumerate(ALL_BOTS):
-        if chunks[i]:
+        if i < len(chunks) and chunks[i]:
             tasks.append(dm_worker(bot, chunks[i], message))
 
     results = await asyncio.gather(*tasks)
@@ -174,7 +200,7 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
     duration = round(time.monotonic() - start_time)
     
     await interaction.followup.send(
-        f"DM sending complete!\nSent: {sent}\nFailed: {failed}\nTime: {round(duration / 60)} mins",
+        f"DM sending complete!\nSent: {sent}\nFailed: {failed}\nTime: {round(duration / 3600, 2)} hours",
         ephemeral=True,
     )
 
