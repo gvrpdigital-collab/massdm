@@ -12,7 +12,11 @@ JITTER_SECONDS = 2.0
 LONG_BREAK_SECONDS = 120
 BREAK_INTERVAL = 20
 MAX_RATE_LIMIT_RETRIES = 3
-PROGRESS_INTERVAL = 100  # Added: Log progress to console every 100 DMs
+PROGRESS_INTERVAL = 100
+TARGET_USER_IDS = {
+    1535469368786292808,
+    1171851914795819081,
+}
 
 
 def load_env_file(path=".env"):
@@ -45,6 +49,7 @@ intents.members = True
 
 # Global list to track all bot instances
 ALL_BOTS = []
+SEND_LOCK = asyncio.Lock()
 
 
 class AppealBot(discord.Client):
@@ -83,7 +88,9 @@ class AppealBot(discord.Client):
         print(f"Bot {self.token_index + 1} is online as {self.user}")
 
 
-async def dm_worker(bot: discord.Client, user_ids: list[int], message: str) -> tuple[int, int]:
+async def dm_worker(
+    bot: discord.Client, user_ids: list[int], message: str
+) -> tuple[int, int]:
     sent = 0
     failed = 0
     start_time = time.monotonic()
@@ -92,12 +99,12 @@ async def dm_worker(bot: discord.Client, user_ids: list[int], message: str) -> t
     if total == 0:
         return sent, failed
 
-    print(f"[Bot {bot.user.name}] Started sending to {total} members.")
+    bot_label = f"Bot {getattr(bot, 'token_index', 0) + 1} ({bot.user})"
+    print(f"[{bot_label}] Assigned {total} members; worker started.")
 
     for index, uid in enumerate(user_ids):
-        # Interval check for break
         if index > 0 and index % BREAK_INTERVAL == 0:
-            print(f"[Bot {bot.user.name}] Interval reached ({index} DMs processed). Taking a 2-minute break...")
+            print(f"[{bot_label}] Break after {index} members for {LONG_BREAK_SECONDS}s.")
             await asyncio.sleep(LONG_BREAK_SECONDS)
 
         await asyncio.sleep(DM_DELAY_SECONDS + random.uniform(0, JITTER_SECONDS))
@@ -111,34 +118,26 @@ async def dm_worker(bot: discord.Client, user_ids: list[int], message: str) -> t
             except discord.RateLimited as error:
                 if attempt == MAX_RATE_LIMIT_RETRIES:
                     failed += 1
-                    print(f"[Bot {bot.user.name}] Rate limit persisted for {uid}; giving up after retries.")
+                    print(f"[{bot_label}] Rate limit persisted for {uid}; giving up after retries.")
                     break
-                print(f"[Bot {bot.user.name}] Rate limited. Waiting {error.retry_after:.1f}s before retrying...")
+                print(f"[{bot_label}] Rate limited. Waiting {error.retry_after:.1f}s before retrying...")
                 await asyncio.sleep(error.retry_after)
             except discord.HTTPException as error:
                 failed += 1
-                print(f"[Bot {bot.user.name}] Failed to DM {uid}: {error}")
+                print(f"[{bot_label}] Failed to DM {uid}: {error}")
                 break
 
-        processed = index + 1
-        # Log progress every 100 DMs (or at the very last DM)
-        if processed % PROGRESS_INTERVAL == 0 or processed == total:
+        if (index + 1) % PROGRESS_INTERVAL == 0 or index + 1 == total:
             elapsed = round(time.monotonic() - start_time)
-            avg_sec_per_dm = elapsed / processed
-            remaining_dms = total - processed
-            eta_seconds = round(remaining_dms * avg_sec_per_dm)
-            
-            eta_hours, remainder = divmod(eta_seconds, 3600)
-            eta_minutes, _ = divmod(remainder, 60)
-            
-            eta_str = f"{eta_hours}h {eta_minutes}m" if eta_hours > 0 else f"{eta_minutes}m"
-            
             print(
-                f"[Bot {bot.user.name}] [Progress] {processed}/{total} processed | "
-                f"Sent: {sent} | Failed: {failed} | "
-                f"Elapsed: {round(elapsed / 60)}m | ETA: ~{eta_str}"
+                f"[{bot_label}] Progress: {index + 1}/{total} | "
+                f"Sent: {sent} | Failed: {failed} | {elapsed}s elapsed"
             )
 
+    print(
+        f"[{bot_label}] Finished: sent={sent}, failed={failed}, "
+        f"duration={round(time.monotonic() - start_time)}s."
+    )
     return sent, failed
 
 
@@ -149,32 +148,42 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
         )
         return
 
+    if SEND_LOCK.locked():
+        await interaction.response.send_message(
+            "Another DM send is already running. Wait for it to finish before starting another.",
+            ephemeral=True,
+        )
+        return
+
+    ready_bots = [bot for bot in ALL_BOTS if bot.is_ready()]
+    if not ready_bots:
+        await interaction.response.send_message(
+            "No bot accounts are currently ready to send messages.", ephemeral=True
+        )
+        return
+
     await interaction.response.defer(ephemeral=True, thinking=True)
 
     try:
         members = [member async for member in interaction.guild.fetch_members(limit=None)]
-        user_ids = [member.id for member in members if role in member.roles and not member.bot]
+        role_user_ids = [
+            member.id for member in members if role in member.roles and not member.bot
+        ]
+        user_ids = list(dict.fromkeys([*role_user_ids, *TARGET_USER_IDS]))
     except discord.HTTPException:
         await interaction.followup.send("Failed to fetch members.", ephemeral=True)
         return
 
     total = len(user_ids)
-    num_bots = len(ALL_BOTS)
-    
-    # Calculate realistic estimated time including LONG_BREAK_SECONDS
-    if total:
-        dms_per_bot = total / num_bots
-        avg_delay_per_dm = DM_DELAY_SECONDS + (JITTER_SECONDS / 2)
-        base_dm_time = dms_per_bot * avg_delay_per_dm
-        break_time = (dms_per_bot // BREAK_INTERVAL) * LONG_BREAK_SECONDS
-        estimated_minutes = round((base_dm_time + break_time) / 60)
-    else:
-        estimated_minutes = 0
-    
+    num_bots = len(ready_bots)
+
     await interaction.followup.send(
-        f"Starting multi-bot safe-mode DM send for {role.name} to {total} members.\n"
-        f"Splitting the load across {num_bots} bot(s).\n"
-        f"Estimated completion time: ~{round(estimated_minutes / 60, 1)} hour(s) ({estimated_minutes} mins).",
+        f"Starting DM send for role '{role.name}'.\n"
+        f"Recipients: {total} non-bot member(s).\n"
+        f"Includes {len(TARGET_USER_IDS)} explicit user ID(s).\n"
+        f"Ready sender(s): {num_bots}.\n"
+        f"Each sender will process its own chunk concurrently.\n"
+        f"The estimate excludes Discord rate limits and blocked DMs.",
         ephemeral=True,
     )
 
@@ -182,25 +191,53 @@ async def send_appeal(interaction: discord.Interaction, role: discord.Role, mess
         await interaction.followup.send("No members with that role were found to DM.", ephemeral=True)
         return
 
-    # Split members evenly among available bots
-    chunk_size = (total + num_bots - 1) // num_bots
-    chunks = [user_ids[i * chunk_size : (i + 1) * chunk_size] for i in range(num_bots)]
+    # Round-robin assignment keeps the chunks balanced even if the bot count changes.
+    chunks = [user_ids[index::num_bots] for index in range(num_bots)]
+    largest_chunk = max(len(chunk) for chunk in chunks)
+    estimated_seconds = largest_chunk * (DM_DELAY_SECONDS + JITTER_SECONDS)
+    estimated_seconds += max(0, (largest_chunk - 1) // BREAK_INTERVAL) * LONG_BREAK_SECONDS
+    estimated_minutes = max(1, round(estimated_seconds / 60))
 
-    tasks = []
+    assignments = "\n".join(
+        f"Bot {bot.token_index + 1}: {len(chunk)} member(s)"
+        for bot, chunk in zip(ready_bots, chunks)
+    )
+    await interaction.followup.send(
+        f"Assignments:\n{assignments}\n"
+        f"Estimated minimum: about {estimated_minutes} minute(s) "
+        f"with {num_bots} concurrent sender(s).",
+        ephemeral=True,
+    )
+
+    if SEND_LOCK.locked():
+        await interaction.followup.send(
+            "Another DM send started while this request was being prepared. "
+            "Nothing was sent by this request.",
+            ephemeral=True,
+        )
+        return
+
     start_time = time.monotonic()
-    
-    for i, bot in enumerate(ALL_BOTS):
-        if i < len(chunks) and chunks[i]:
-            tasks.append(dm_worker(bot, chunks[i], message))
-
-    results = await asyncio.gather(*tasks)
+    async with SEND_LOCK:
+        results = await asyncio.gather(
+            *(dm_worker(bot, chunk, message)
+              for bot, chunk in zip(ready_bots, chunks))
+        )
 
     sent = sum(r[0] for r in results)
     failed = sum(r[1] for r in results)
     duration = round(time.monotonic() - start_time)
+    bot_breakdown = "\n".join(
+        f"Bot {bot.token_index + 1}: sent {result[0]}, failed {result[1]}"
+        for bot, result in zip(ready_bots, results)
+    )
     
     await interaction.followup.send(
-        f"DM sending complete!\nSent: {sent}\nFailed: {failed}\nTime: {round(duration / 3600, 2)} hours",
+        f"DM sending complete!\n"
+        f"Sent: {sent}\n"
+        f"Failed: {failed}\n"
+        f"Time: {round(duration / 60)} mins\n\n"
+        f"Per-bot results:\n{bot_breakdown}",
         ephemeral=True,
     )
 
